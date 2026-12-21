@@ -13,3 +13,10 @@ venv/
 # OS / Editor
 .vscode/
 .DS_Store
+
+# Local-dev image uploads (production uses Cloudinary). The 8 legacy files already
+# tracked under backend/uploads/ stay tracked until scripts/migrate_local_images.py runs.
+backend/uploads/*
+
+# Test / build artefacts
+.pytest_cache/

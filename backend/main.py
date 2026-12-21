@@ -1,431 +1,157 @@
-from dotenv import load_dotenv
-load_dotenv()
+"""Lost & Found API.
 
+Start command (unchanged from the original deployment):
+    uvicorn main:app --host 0.0.0.0 --port $PORT
+"""
+import logging
 import os
-import shutil
+import time
 import uuid
-from datetime import date
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from contextlib import asynccontextmanager
+
+import psycopg2
+import psycopg2.errors
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
-from db import get_db
-from auth import verify_google_token
+
+from config import get_settings
+from db import DatabaseUnavailable, close_pool
+from errors import DomainError
+from logging_config import configure_logging
+from routers import admin, auth_routes, claims, health, items
+from storage import ImageValidationError, StorageError
+
+settings = get_settings()
+configure_logging(settings.log_level)
+log = logging.getLogger("api")
 
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    log.info(
+        "api starting",
+        extra={
+            "environment": settings.environment,
+            "storage": settings.storage_backend,
+            "cors_origins": list(settings.cors_origins),
+        },
+    )
+    yield
+    close_pool()
 
-UPLOAD_DIR = "uploads"
-if not os.path.exists(UPLOAD_DIR):
-    os.makedirs(UPLOAD_DIR)
 
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+app = FastAPI(title="BITS Lost & Found API", version="2.0.0", lifespan=lifespan)
 
-origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "https://lost-and-found-bits.vercel.app",
-    "https://lost-and-found-bits.vercel.app/"
-]
-
+# ---------------------------------------------------------------- CORS
+# Explicit allow-list from CORS_ORIGINS (comma separated). No wildcard. Credentials are
+# not needed because auth uses an Authorization header, not cookies.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=list(settings.cors_origins),
+    allow_origin_regex=settings.cors_origin_regex,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
+    max_age=600,
 )
 
-# ==========================
-# REQUEST MODELS
-# ==========================
-
-class GoogleLoginRequest(BaseModel):
-    id_token: str
-
-
-class ClaimRequest(BaseModel):
-    item_id: int
-    user_id: int
-    id_number: str
-    room_number: str
-    phone_number: str
-
-
-# ==========================
-# AUTH
-# ==========================
-
-@app.post("/api/auth/google")
-def google_login(payload: GoogleLoginRequest):
-
-    user = verify_google_token(payload.id_token)
-
-    if not user:
-        raise HTTPException(status_code=401, detail="Invalid token")
-
-    if not user["email"].endswith("@hyderabad.bits-pilani.ac.in"):
-        raise HTTPException(status_code=403, detail="BITS email required")
-
-    conn = get_db()
-    cur = conn.cursor()
-
-    try:
-        cur.execute('SELECT user_id FROM "USER" WHERE email=%s', (user["email"],))
-        row = cur.fetchone()
-
-        if row:
-            user_id = row[0]
-        else:
-            cur.execute("""
-                INSERT INTO "USER" (name, email, bits_id)
-                VALUES (%s, %s, %s)
-                RETURNING user_id
-            """, (user["name"], user["email"], user["email"].split('@')[0]))
-            user_id = cur.fetchone()[0]
-            conn.commit()
-
-        return {"user_id": user_id, "email": user["email"]}
-
-    finally:
-        cur.close()
-        conn.close()
-
-
-# ==========================
-# ADD ITEM (REPORT)
-# ==========================
-
-@app.post("/api/items")
-def add_item(
-    item_name: str = Form(...),
-    description: str = Form(...),
-    location: str = Form(...),
-    date_found: date = Form(...),
-    category_id: int = Form(...),
-    user_id: int = Form(...),
-    image: UploadFile = File(None),
-    phone_number: str = Form(...),
-    room_number: str = Form(...)
-):
-    filename = None
-
-    if image:
-        if image.content_type not in ["image/jpeg", "image/png"]:
-            raise HTTPException(400, "Only JPG and PNG allowed")
-
-        extension = image.filename.split(".")[-1]
-        filename = f"{uuid.uuid4()}.{extension}"
-        file_path = os.path.join(UPLOAD_DIR, filename)
-
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(image.file, buffer)
-
-    conn = get_db()
-    cur = conn.cursor()
-
-    try:
-        cur.execute("""
-            INSERT INTO ITEM
-            (item_name, description, location_found, date_found,
-             image_url, uploaded_by, current_holder, holder_phone, holder_room, category_id)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-        """, (
-            item_name,
-            description,
-            location,
-            date_found,
-            f"/uploads/{filename}" if filename else None,
-            user_id,
-            user_id,
-            phone_number,
-            room_number,
-            category_id
-        ))
-
-        conn.commit()
-        return {"status": "Item added"}
-
-    finally:
-        cur.close()
-        conn.close()
-
-
-# ==========================
-# GET ITEMS (WITH REPORTER DETAILS)
-# ==========================
-
-@app.get("/api/items")
-def get_items(
-    category: str | None = None,
-    days: int | None = None,
-    location: str | None = None,
-    search: str | None = None
-):
-    query = """
-        SELECT 
-            I.item_id,
-            I.item_name,
-            I.description,
-            I.location_found,
-            I.date_found,
-            I.image_url,
-            C.category_name,
-            U.name,
-            I.holder_phone,
-            I.holder_room
-        FROM ITEM I
-        JOIN CATEGORY C ON I.category_id = C.category_id
-        JOIN "USER" U ON I.current_holder = U.user_id
-        WHERE I.status='FOUND'
-    """
-
-    params = []
-
-    if category:
-        query += " AND C.category_name=%s"
-        params.append(category)
-
-    if days:
-        query += " AND I.date_found >= CURRENT_DATE - INTERVAL %s"
-        params.append(f"{days} days")
-
-    if location:
-        query += " AND LOWER(I.location_found) LIKE LOWER(%s)"
-        params.append(f"%{location}%")
-
-    if search:
-        query += " AND LOWER(I.item_name) LIKE LOWER(%s)"
-        params.append(f"%{search}%")
-
-    conn = get_db()
-    cur = conn.cursor()
-
-    try:
-        cur.execute(query, tuple(params))
-        rows = cur.fetchall()
-
-        return [
-            {
-                "item_id": r[0],
-                "item_name": r[1],
-                "description": r[2],
-                "location_found": r[3],
-                "date_found": r[4],
-                "image_url": r[5],
-                "category_name": r[6],
-                "reporter_name": r[7],
-                "reporter_phone": r[8],
-                "reporter_room": r[9],
-            }
-            for r in rows
-        ]
-    finally:
-        cur.close()
-        conn.close()
-
-
-# ==========================
-# CLAIM ITEM
-# ==========================
-
-@app.post("/api/claim")
-def claim_item(data: ClaimRequest):
-
-    conn = get_db()
-    conn.autocommit = False
-    cur = conn.cursor()
-
-    try:
-        cur.execute("SELECT status FROM ITEM WHERE item_id=%s", (data.item_id,))
-        status = cur.fetchone()
-
-        if not status or status[0] != "FOUND":
-            raise HTTPException(400, "Item not available")
-
-        cur.execute("""
-            INSERT INTO CLAIM (item_id, claimed_by, room_number, phone_number)
-            VALUES (%s,%s,%s,%s)
-            RETURNING claim_id
-        """, (
-            data.item_id,
-            data.user_id,
-            data.room_number,
-            data.phone_number
-        ))
-
-        claim_id = cur.fetchone()[0]
-
-        cur.execute("""
-            INSERT INTO CLAIMANT_ID_DETAILS (claim_id, id_number)
-            VALUES (%s,%s)
-        """, (claim_id, data.id_number))
-
-        cur.execute("""
-            UPDATE ITEM
-            SET status='CLAIMED',
-                current_holder=%s,
-                holder_phone=%s,
-                holder_room=%s
-            WHERE item_id=%s
-        """, (data.user_id, data.phone_number, data.room_number, data.item_id))
-
-        conn.commit()
-        return {"status": "Item claimed"}
-
-    except:
-        conn.rollback()
-        raise
-
-    finally:
-        cur.close()
-        conn.close()
-
-
-# ==========================
-# ALL CLAIMS PAGE
-# ==========================
-
-@app.get("/api/claims")
-def get_all_claims():
-
-    conn = get_db()
-    cur = conn.cursor()
-
-    try:
-        cur.execute("""
-            SELECT 
-                C.claim_id,
-                I.item_id,
-                I.item_name,
-                I.image_url,
-                U.name,
-                D.id_number,
-                C.room_number,
-                C.phone_number,
-                C.claim_date
-            FROM CLAIM C
-            JOIN ITEM I ON C.item_id = I.item_id
-            JOIN "USER" U ON C.claimed_by = U.user_id
-            LEFT JOIN CLAIMANT_ID_DETAILS D 
-                ON D.claim_id = C.claim_id
-            ORDER BY C.claim_date DESC
-        """)
-
-        rows = cur.fetchall()
-
-        return [
-            {
-                "claim_id": r[0],
-                "item_id": r[1],
-                "item_name": r[2],
-                "image_url": r[3],
-                "name": r[4],
-                "id_number": r[5],
-                "room_number": r[6],
-                "phone_number": r[7],
-                "claim_date": r[8],
-            }
-            for r in rows
-        ]
-    finally:
-        cur.close()
-        conn.close()
-
-
-# ==========================
-# MY CLAIMS PAGE
-# ==========================
-
-@app.get("/api/claims/my/{user_id}")
-def get_my_claims(user_id: int):
-
-    conn = get_db()
-    cur = conn.cursor()
-
-    try:
-        cur.execute("""
-            SELECT 
-                C.claim_id,
-                I.item_id,
-                I.item_name,
-                I.image_url,
-                C.claim_date,
-                C.phone_number,
-                C.room_number
-            FROM CLAIM C
-            JOIN ITEM I ON C.item_id = I.item_id
-            WHERE C.claimed_by=%s
-            ORDER BY C.claim_date DESC
-        """, (user_id,))
-
-        rows = cur.fetchall()
-
-        return [
-            {
-                "claim_id": r[0],
-                "item_id": r[1],
-                "item_name": r[2],
-                "image_url": r[3],
-                "claim_date": r[4],
-                "phone_number": r[5],
-                "room_number": r[6],
-            }
-            for r in rows
-        ]
-    finally:
-        cur.close()
-        conn.close()
-
-
-# ==========================
-# REMOVE CLAIM
-# ==========================
-
-@app.delete("/api/claims/{claim_id}")
-def remove_claim(claim_id: int):
-
-    conn = get_db()
-    conn.autocommit = False
-    cur = conn.cursor()
-
-    try:
-        cur.execute("""
-            SELECT item_id, claimed_by, phone_number, room_number
-            FROM CLAIM
-            WHERE claim_id=%s
-        """, (claim_id,))
-        row = cur.fetchone()
-
-        if not row:
-            raise HTTPException(404, "Claim not found")
-
-        item_id, claimed_by, claim_phone, claim_room = row
-
-        cur.execute("""
-            UPDATE ITEM
-            SET status='FOUND',
-                current_holder=%s,
-                holder_phone=%s,
-                holder_room=%s
-            WHERE item_id=%s
-        """, (
-            claimed_by,
-            claim_phone,
-            claim_room,
-            item_id
-        ))
-
-        cur.execute("DELETE FROM CLAIM WHERE claim_id=%s", (claim_id,))
-
-        conn.commit()
-        return {"status": "Claim removed"}
-
-    except:
-        conn.rollback()
-        raise
-
-    finally:
-        cur.close()
-        conn.close()
 
+# ---------------------------------------------------------------- request logging
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    request_id = request.headers.get("x-request-id", "")[:64] or uuid.uuid4().hex[:16]
+    request.state.request_id = request_id
+    started = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+    response.headers["X-Request-ID"] = request_id
+    # Only log what is worth reading: errors and slow requests. Never the query string
+    # (it can contain search text) or headers (they carry the bearer token).
+    if response.status_code >= 400 or elapsed_ms > 1000:
+        level = logging.WARNING if response.status_code >= 500 or elapsed_ms > 1000 else logging.INFO
+        log.log(
+            level,
+            "request",
+            extra={
+                "request_id": request_id,
+                "method": request.method,
+                "path": request.url.path,
+                "status": response.status_code,
+                "ms": elapsed_ms,
+            },
+        )
+    return response
+
+
+# ---------------------------------------------------------------- error mapping
+def _error(request: Request, status_code: int, detail: str) -> JSONResponse:
+    return JSONResponse(
+        {"detail": detail, "request_id": getattr(request.state, "request_id", None)},
+        status_code=status_code,
+    )
+
+
+@app.exception_handler(DomainError)
+async def domain_error(request: Request, exc: DomainError):
+    return _error(request, exc.status_code, exc.detail)
+
+
+@app.exception_handler(ImageValidationError)
+async def image_error(request: Request, exc: ImageValidationError):
+    return _error(request, exc.status_code, str(exc))
+
+
+@app.exception_handler(StorageError)
+async def storage_error(request: Request, exc: StorageError):
+    log.error("object storage error", exc_info=exc, extra={"request_id": request.state.request_id})
+    return _error(request, 503, "Image storage is temporarily unavailable, please try again")
+
+
+@app.exception_handler(psycopg2.errors.UniqueViolation)
+async def unique_violation(request: Request, exc: psycopg2.errors.UniqueViolation):
+    # Safety net: the row lock should make this unreachable for claims, but if the
+    # partial unique index fires, the client still gets a clean conflict, not a 500.
+    constraint = getattr(getattr(exc, "diag", None), "constraint_name", None)
+    log.warning("unique violation", extra={"constraint": constraint, "request_id": request.state.request_id})
+    if constraint == "uq_claim_live_per_item":
+        return _error(request, 409, "This item was just claimed by someone else")
+    return _error(request, 409, "This record already exists")
+
+
+@app.exception_handler(psycopg2.errors.LockNotAvailable)
+async def lock_timeout(request: Request, exc: psycopg2.errors.LockNotAvailable):
+    return _error(request, 409, "This item is being updated by someone else, please retry")
+
+
+@app.exception_handler(DatabaseUnavailable)
+async def db_unavailable(request: Request, exc: DatabaseUnavailable):
+    log.error("database unavailable", extra={"request_id": request.state.request_id, "reason": str(exc)})
+    return _error(request, 503, "Database temporarily unavailable, please try again")
+
+
+@app.exception_handler(psycopg2.OperationalError)
+async def db_operational(request: Request, exc: psycopg2.OperationalError):
+    log.error("database error", exc_info=exc, extra={"request_id": request.state.request_id})
+    return _error(request, 503, "Database temporarily unavailable, please try again")
+
+
+@app.exception_handler(Exception)
+async def unhandled(request: Request, exc: Exception):
+    log.error("unhandled error", exc_info=exc, extra={"request_id": getattr(request.state, "request_id", None)})
+    return _error(request, 500, "Internal server error")
+
+
+# ---------------------------------------------------------------- routes
+app.include_router(health.router)
+app.include_router(auth_routes.router)
+app.include_router(items.router)
+app.include_router(claims.router)
+app.include_router(admin.router)
+
+# Legacy images (pre-Cloudinary rows store "/uploads/<file>"). Served only until
+# scripts/migrate_local_images.py has moved them; new uploads never land here in production.
+if os.path.isdir(settings.local_upload_dir):
+    app.mount("/uploads", StaticFiles(directory=settings.local_upload_dir), name="uploads")
