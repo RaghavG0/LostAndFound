@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { googleLogin } from "@/lib/api";
-import { storeUser } from "@/lib/auth";
+import { storeSession } from "@/lib/auth";
 import { useRouter } from "next/navigation";
 import { useToast } from "@/hooks/use-toast";
 
@@ -19,8 +19,8 @@ declare global {
   }
 }
 
-const GOOGLE_CLIENT_ID =
-  process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID!;
+// Public by design (the OAuth client ID is not a secret).
+const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ?? "";
 
 
 const GoogleLoginButton = () => {
@@ -36,13 +36,13 @@ const GoogleLoginButton = () => {
         client_id: GOOGLE_CLIENT_ID,
         callback: async (response: { credential: string }) => {
           try {
-            const user = await googleLogin(response.credential);
+            const session = await googleLogin(response.credential);
 
-            storeUser(user);
+            storeSession(session);
 
             toast({
               title: "Welcome! 🎉",
-              description: `Signed in as ${user.email}`,
+              description: `Signed in as ${session.user.email}`,
             });
 
             router.push("/items");

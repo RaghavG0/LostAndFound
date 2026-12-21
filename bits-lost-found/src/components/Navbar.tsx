@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { clearUser, getStoredUser } from "@/lib/auth";
+import { clearSession, useSession } from "@/lib/auth";
 import {
   Package,
   PlusCircle,
   ClipboardList,
+  FileText,
   LogOut,
   Sparkles,
   UserCheck,
@@ -15,10 +16,11 @@ import {
 const Navbar = () => {
   const pathname = usePathname();
   const router = useRouter();
-  const user = getStoredUser();
+  const session = useSession();
+  const user = session?.user;
 
   const handleLogout = () => {
-    clearUser();
+    clearSession();
     router.push("/");
   };
 
@@ -60,6 +62,12 @@ const Navbar = () => {
                 <span className="hidden sm:inline">Report</span>
               </Link>
 
+              {/* My Reports */}
+              <Link href="/my-reports" className={linkClass("/my-reports")}>
+                <FileText className="w-4 h-4" />
+                <span className="hidden sm:inline">My Reports</span>
+              </Link>
+
               {/* My Claims */}
               <Link href="/my-claims" className={linkClass("/my-claims")}>
                 <UserCheck className="w-4 h-4" />
@@ -82,6 +90,8 @@ const Navbar = () => {
               {/* Logout */}
               <button
                 onClick={handleLogout}
+                aria-label="Sign out"
+                title="Sign out"
                 className="flex items-center gap-2 px-3 py-2 rounded-xl text-sm font-medium text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-all duration-200 ml-1"
               >
                 <LogOut className="w-4 h-4" />

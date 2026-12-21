@@ -1,14 +1,20 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { addItem, CATEGORIES } from "@/lib/api";
-import { getStoredUser, isLoggedIn } from "@/lib/auth";
+import { addItem, errorMessage } from "@/lib/api";
+import { useRequireAuth } from "@/lib/auth";
+import { useCategories } from "@/hooks/use-categories";
 import Navbar from "@/components/Navbar";
 import { useToast } from "@/hooks/use-toast";
 import { PlusCircle, Send } from "lucide-react";
 
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // mirrors the API's MAX_UPLOAD_BYTES default
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+
 export default function AddItemPage() {
+  const session = useRequireAuth();
+  const { categories, error: categoriesError } = useCategories();
   const router = useRouter();
   const { toast } = useToast();
   const [imageFile, setImageFile] = useState<File | null>(null);
@@ -24,13 +30,6 @@ export default function AddItemPage() {
     room_number: "",
   });
 
-  // 🔒 Protect route
-  useEffect(() => {
-    if (!isLoggedIn()) {
-      router.push("/");
-    }
-  }, [router]);
-
   const handleChange = (
     e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>
   ) => {
@@ -39,8 +38,7 @@ export default function AddItemPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const user = getStoredUser();
-    if (!user) return;
+    if (!session || submitting) return;
 
     if (
       !form.item_name ||
@@ -68,7 +66,6 @@ export default function AddItemPage() {
       formData.append("location", form.location);
       formData.append("date_found", form.date_found);
       formData.append("category_id", form.category_id);
-      formData.append("user_id", String(user.user_id));
       formData.append("phone_number", form.phone_number);
       formData.append("room_number", form.room_number);
 
@@ -84,16 +81,18 @@ export default function AddItemPage() {
       });
 
       router.push("/items");
-    } catch {
+    } catch (err) {
       toast({
-        title: "Error",
-        description: "Failed to add item.",
+        title: "Couldn't report item",
+        description: errorMessage(err, "Failed to add item."),
         variant: "destructive",
       });
     } finally {
       setSubmitting(false);
     }
   };
+
+  if (!session) return null;
 
   return (
     <div className="min-h-screen bg-background">
@@ -158,10 +157,10 @@ export default function AddItemPage() {
                 onChange={handleChange}
                 className="input-styled"
               >
-                <option value="">Select...</option>
-                {CATEGORIES.map((cat) => (
-                  <option key={cat.id} value={cat.id}>
-                    {cat.name}
+                <option value="">{categoriesError ? "Couldn't load categories" : "Select..."}</option>
+                {categories.map((cat) => (
+                  <option key={cat.category_id} value={cat.category_id}>
+                    {cat.category_name}
                   </option>
                 ))}
               </select>
@@ -227,15 +226,27 @@ export default function AddItemPage() {
           {/* Image */}
           <div>
             <label className="block text-sm font-medium text-foreground mb-1.5">
-              Upload Image (JPG or PNG only)
+              Upload Image (JPG, PNG or WebP, max 5 MB)
             </label>
             <input
               type="file"
-              accept="image/jpeg, image/png"
+              accept="image/jpeg,image/png,image/webp"
               onChange={(e) => {
-                if (e.target.files) {
-                  setImageFile(e.target.files[0]);
+                const file = e.target.files?.[0] ?? null;
+                // Client-side checks are only for fast feedback; the API re-validates the bytes.
+                if (file && !IMAGE_TYPES.includes(file.type)) {
+                  toast({ title: "Unsupported image", description: "Use a JPG, PNG or WebP image.", variant: "destructive" });
+                  e.target.value = "";
+                  setImageFile(null);
+                  return;
                 }
+                if (file && file.size > MAX_IMAGE_BYTES) {
+                  toast({ title: "Image too large", description: "Images must be 5 MB or smaller.", variant: "destructive" });
+                  e.target.value = "";
+                  setImageFile(null);
+                  return;
+                }
+                setImageFile(file);
               }}
               className="input-styled"
             />
