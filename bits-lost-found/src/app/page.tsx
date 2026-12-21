@@ -2,18 +2,19 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { isLoggedIn } from "@/lib/auth";
+import { useSession } from "@/lib/auth";
 import GoogleLoginButton from "@/components/GoogleLoginButton";
 import { MapPin, Package, Shield } from "lucide-react";
 
 export default function HomePage() {
   const router = useRouter();
+  const session = useSession();
 
   useEffect(() => {
-    if (isLoggedIn()) {
-      router.push("/items");
+    if (session) {
+      router.replace("/items");
     }
-  }, [router]);
+  }, [router, session]);
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-background relative overflow-hidden px-4">

@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { CATEGORIES, type FilterParams } from "@/lib/api";
+import { type FilterParams } from "@/lib/api";
+import { useCategories } from "@/hooks/use-categories";
 import { Search, SlidersHorizontal, X } from "lucide-react";
 
 interface FiltersProps {
@@ -12,6 +13,7 @@ const Filters = ({ onFilterChange }: FiltersProps) => {
   const [location, setLocation] = useState("");
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState(false);
+  const { categories } = useCategories();
 
   const hasFilters = category || days || location || search;
 
@@ -75,8 +77,8 @@ const Filters = ({ onFilterChange }: FiltersProps) => {
                 className="input-styled"
               >
                 <option value="">All Categories</option>
-                {CATEGORIES.map((cat) => (
-                  <option key={cat.id} value={cat.name}>{cat.name}</option>
+                {categories.map((cat) => (
+                  <option key={cat.category_id} value={cat.category_name}>{cat.category_name}</option>
                 ))}
               </select>
             </div>
